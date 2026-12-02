@@ -65,9 +65,8 @@ jobs:
         run: |
           python3 tools/write_build_manifest.py
           godot --headless --editor --import
-          godot --headless --script tests/run_model_test.gd
-          godot --headless --script tests/game_flow_test.gd
-          godot --headless --script tests/portal_flow_test.gd
+          godot --headless --script tests/blackout_model_test.gd
+          godot --headless --script tests/blackout_flow_test.gd
 
       - name: Export Web build
         run: |
