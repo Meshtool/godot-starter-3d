@@ -38,6 +38,7 @@ var cam: Camera3D
 var active := false              # run started
 var ended := false
 var calm := true                 # reduced motion default on
+var bound_x := 130.0             # derived from city extent in _build_city()
 
 var font: FontFile
 
@@ -171,6 +172,9 @@ func _tower_height(r: Dictionary) -> float:
 func _build_city() -> void:
 	var n := repos.size()
 	var start_x := -((n - 1) * TOWER_GAP) / 2.0
+	# Movement bounds follow the generated strip, so every tower in any
+	# daily snapshot stays reachable (Codex P2, PR #10).
+	bound_x = absf(start_x) + TOWER_GAP
 	for i in n:
 		var r: Dictionary = repos[i]
 		var id := _repo_id(r)
@@ -468,7 +472,7 @@ func _physics_process(dt: float) -> void:
 	if velocity.length() > MOVE_MAX * (1.6 if Input.is_key_pressed(KEY_SPACE) else 1.0):
 		velocity = velocity.normalized() * MOVE_MAX
 	player.position += velocity * dt
-	player.position.x = clampf(player.position.x, -130.0, 130.0)
+	player.position.x = clampf(player.position.x, -bound_x, bound_x)
 	player.position.z = clampf(player.position.z, -14.0, 14.0)
 
 	# camera chase

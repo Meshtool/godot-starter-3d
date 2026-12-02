@@ -30,6 +30,11 @@ func exercise() -> void:
 	check(game.tower_order.size() == expected, "one tower per live repo (%d)" % expected)
 	check(game.calm, "calm motion is the default")
 
+	var widest := 0.0
+	for id in game.tower_order:
+		widest = maxf(widest, absf(game.towers[id]["pos"].x))
+	check(game.bound_x >= widest, "movement bounds cover every tower in the snapshot")
+
 	game.start_run()
 	check(game.active and not game.ended, "start_run arms the grid")
 
