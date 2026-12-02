@@ -1,1186 +1,552 @@
 extends Node3D
-## MESH CITY · GONZO RUN — a fever-dream drive down the repo strip.
-## Ink splatter, acid neon, and a fever that climbs with every orb.
-## Each public repo is a tower: height = size, glow = how recently it was pushed,
-## orbs = open issues/PRs (+1 per repo). Collect every orb to sync the estate.
-## Walk up to a tower to read its card; press E to open the repo.
+## BLACKOUT CITY — the estate has gone dark; you are the last live current.
+## Every tower is a live GitHub repo from the Meshtool estate. Boot them all
+## on one charge to seal the district. Sealing prints a local run receipt and
+## shows the company behind the city. Every run, proven.
 
-const UI_FONT = preload("res://assets/fonts/InterVariable.ttf")
-const RELEASE_ID := "solo-v1-20261115"
-const SOLO_TEXTURE = preload("res://assets/solo/solo-v1.png")
+const BlackoutModel := preload("res://blackout_model.gd")
+
 const DATA_PATH := "res://data/repos.json"
-const GOLD := Color(1.0, 0.78, 0.25)
-const TURQ := Color(0.18, 0.95, 0.85)
-const LAVA := Color(1.0, 0.42, 0.12)
-const DIM := Color(0.35, 0.35, 0.4)
-const ACID := Color(1.0, 0.12, 0.62)
-const INFO_RADIUS := 4.5
-const SPEED := 9.0
-const JUMP := 9.0
-const GRAVITY := 24.0
-
-var player: CharacterBody3D
-var cam: Camera3D
-var towers: Array = []   # {node, repo, pos}
-var tickers: Array = []  # {label, text, off} — each tower scrolls its own last commit
-var ticker_clock := 0.0
-var self_repo := ""      # "org/name" of this game's own repo (from repos.json)
-var self_pos = null
-var data_generated := ""
-const HEART := Vector3(0, 16, 0)  # the runtime: every repo's receipts flow here
-var pulses: Array = []   # {node, from, to, t, speed}
-
-# ---- the effort layer: who is building, and how hard ----
 const DESK_PATH := "res://data/desk.json"
-const BUILDER_COLORS := {
-	"Claude": Color(1.0, 0.55, 0.35), "Copilot": Color(0.7, 0.45, 1.0),
-	"Codex": Color(0.6, 1.0, 0.75), "dependabot": Color(0.45, 0.5, 0.55),
-	"github-actions": Color(0.45, 0.5, 0.55),
-}
-var moths: Array = []    # {node, path:[Vector3], seg, t, speed, wobble}
-var bricks: Array = []   # {node, y, delay}
-var rings: Array = []    # {node, base, phase}
-var storms: Array = []   # {light, phase}
-var lanterns: Array = [] # {node, r, ang, h, speed, stale}
-var week := {"commits": 0, "merged": 0, "builders": {}}
-var desk := {}
-var hud_effort: Label
-var orbs: Array = []     # Area3D
-var total_orbs := 0
-var collected := 0
-var elapsed := 0.0
-var finished := false
-var near_repo = null
-var calm_motion := true
-var motion_button: Button
-var autopilot := "--demo" in OS.get_cmdline_user_args()
+const RECEIPT_PATH := "user://blackout-receipts.json"
 
-var hud_title: Label
-var hud_count: Label
-var hud_time: Label
-var hud_data: Label
-var card: PanelContainer
-var card_title: Label
-var card_body: Label
-var banner: Label
-var dispatch: Label
-var dispatch_timer := 0.0
-var fever_mat: ShaderMaterial
-var fever_overlay: ColorRect
-var splats: SplatLayer
-var fever := 0.0
+const COL_BG := Color(0.027, 0.027, 0.035)
+const COL_GOLD := Color(0.961, 0.757, 0.294)
+const COL_CYAN := Color(0.22, 0.882, 0.831)
+const COL_INK := Color(0.949, 0.937, 0.902)
+const COL_DIM := Color(0.54, 0.56, 0.63)
+const COL_ALARM := Color(1.0, 0.278, 0.341)
+
+const TOWER_GAP := 7.0
+const BOOT_RADIUS := 3.2
+const MOVE_ACCEL := 46.0
+const MOVE_MAX := 11.0
+const DASH_BURST := 16.0
+const FRICTION := 6.0
+
+var model: RefCounted
+var repos: Array = []
+var desk: Dictionary = {}
+var towers: Dictionary = {}      # id -> {node, body_mat, cap_mat, pos, repo}
+var tower_order: Array = []
+
+var player: Node3D
+var player_light: OmniLight3D
+var velocity := Vector3.ZERO
+var cam: Camera3D
+
+var active := false              # run started
+var ended := false
+var calm := true                 # reduced motion default on
+
+var font: FontFile
+
+# HUD
+var hud: CanvasLayer
+var charge_fill: ColorRect
+var charge_back: ColorRect
+var voltage_label: Label
+var lit_label: Label
+var timer_label: Label
+var chain_label: Label
+var card_panel: PanelContainer
+var card_label: Label
+var overlay: Control
+var near_id := ""
 
 
 func _ready() -> void:
-	_setup_input()
-	_setup_environment()
-	_build_ground()
-	_build_lava()
-	var repos := _load_repos()
-	_build_city(repos)
+	font = load("res://assets/fonts/InterVariable.ttf")
+	_build_environment()
+	repos = _load_repos()
+	desk = _load_desk()
+	_build_city()
 	_build_player()
 	_build_hud()
-	hud_data.text = "%d public repos / snapshot %s" % [towers.size(), _ago(data_generated)]
-	if week.commits > 0 or not desk.is_empty():
-		var who := []
-		for b in week.builders:
-			who.append("%s %d" % [b, int(week.builders[b])])
-		hud_effort.text = "THIS WEEK  %d commits · %d PRs merged · builders: %s" % [
-			week.commits, week.merged, ", ".join(PackedStringArray(who)) if not who.is_empty() else "—"]
-	print("=== SOLO ready: %d studios, %d orbs ===" % [towers.size(), total_orbs])
-	if "--smoke-test" in OS.get_cmdline_user_args():
-		call_deferred("_smoke_test")
+	_setup_model()
+	_show_start()
 
 
-# ---------- setup ----------
-
-func _setup_input() -> void:
-	var binds := {
-		"mv_left": [KEY_A, KEY_LEFT], "mv_right": [KEY_D, KEY_RIGHT],
-		"mv_fwd": [KEY_W, KEY_UP], "mv_back": [KEY_S, KEY_DOWN],
-		"mv_jump": [KEY_SPACE], "open_repo": [KEY_E, KEY_ENTER],
-		"toggle_motion": [KEY_M], "restart_run": [KEY_R],
-	}
-	for action in binds:
-		if not InputMap.has_action(action):
-			InputMap.add_action(action)
-		for k in binds[action]:
-			var ev := InputEventKey.new()
-			ev.physical_keycode = k
-			InputMap.action_add_event(action, ev)
-
-
-func _setup_environment() -> void:
-	var env := Environment.new()
-	env.background_mode = Environment.BG_COLOR
-	env.background_color = Color(0.14, 0.24, 0.25)  # dusk at the roadside studios
-	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
-	env.ambient_light_color = Color(0.95, 0.80, 0.62)
-	env.ambient_light_energy = 0.8
-	env.fog_enabled = true
-	env.fog_light_color = Color(0.30, 0.29, 0.22)
-	env.fog_density = 0.006
-	env.glow_enabled = true
-	env.glow_intensity = 1.1
-	env.glow_bloom = 0.15
-	var we := WorldEnvironment.new()
-	we.environment = env
-	add_child(we)
-
-	var sun := DirectionalLight3D.new()
-	sun.rotation_degrees = Vector3(-55, 30, 0)
-	sun.light_color = Color(1.0, 0.82, 0.59)
-	sun.light_energy = 0.8
-	add_child(sun)
-
-
-func _build_ground() -> void:
-	var ground := StaticBody3D.new()
-	var col := CollisionShape3D.new()
-	var shape := BoxShape3D.new()
-	shape.size = Vector3(140, 1, 140)
-	col.shape = shape
-	ground.add_child(col)
-	var mesh := MeshInstance3D.new()
-	var box := BoxMesh.new()
-	box.size = shape.size
-	mesh.mesh = box
-	mesh.material_override = _mat(Color(0.40, 0.28, 0.17), Color.BLACK, 0.0, 0.0)  # baked desert hardpan
-	ground.add_child(mesh)
-	ground.position.y = -0.5
-	add_child(ground)
-
-	# grid lines: the mesh under the city
-	for i in range(-60, 61, 6):
-		for axis in 2:
-			var line := MeshInstance3D.new()
-			var lb := BoxMesh.new()
-			lb.size = Vector3(120, 0.02, 0.04) if axis == 0 else Vector3(0.04, 0.02, 120)
-			line.mesh = lb
-			line.position = Vector3(0, 0.01, i) if axis == 0 else Vector3(i, 0.01, 0)
-			line.material_override = _mat(Color(0.65, 0.46, 0.27), Color.BLACK, 0.0, 0.0)
-			add_child(line)
-
-
-func _build_lava() -> void:
-	# warm embers drifting up out of the deep — the estate's lava lamp
-	var p := CPUParticles3D.new()
-	p.amount = 60
-	p.lifetime = 9.0
-	p.preprocess = 9.0
-	p.emission_shape = CPUParticles3D.EMISSION_SHAPE_BOX
-	p.emission_box_extents = Vector3(55, 0.5, 55)
-	p.direction = Vector3.UP
-	p.spread = 8.0
-	p.gravity = Vector3(0, 0.6, 0)
-	p.initial_velocity_min = 0.6
-	p.initial_velocity_max = 1.6
-	p.scale_amount_min = 0.5
-	p.scale_amount_max = 1.6
-	var sm := SphereMesh.new()
-	sm.radius = 0.12
-	sm.height = 0.24
-	sm.material = _mat(LAVA, LAVA, 3.0, 0.0)
-	p.mesh = sm
-	add_child(p)
-
-
-# ---------- data ----------
+# ───────────────────────── data ─────────────────────────
 
 func _load_repos() -> Array:
 	if not FileAccess.file_exists(DATA_PATH):
 		push_warning("repos.json missing")
 		return []
 	var parsed = JSON.parse_string(FileAccess.get_file_as_string(DATA_PATH))
-	if typeof(parsed) != TYPE_DICTIONARY:
+	if typeof(parsed) != TYPE_DICTIONARY or not parsed.has("repos"):
 		return []
-	self_repo = parsed.get("self", "Meshtool/godot-starter-3d")
-	data_generated = parsed.get("generated", "")
-	return parsed.get("repos", [])
+	return parsed["repos"]
 
 
-func _ago(iso: String) -> String:
-	var d := _days_since(iso)
-	if d >= 999.0:
-		return "?"
-	if d < 1.0 / 24.0:
-		return "just now"
-	if d < 1.0:
-		return "%dh ago" % int(d * 24.0)
-	return "%dd ago" % int(d)
-
-
-const LANG_COLORS := {
-	"JavaScript": Color(0.95, 0.85, 0.2), "TypeScript": Color(0.2, 0.5, 0.95),
-	"Python": Color(0.25, 0.55, 0.85), "Rust": Color(0.85, 0.45, 0.25),
-	"GDScript": Color(0.35, 0.6, 0.75), "Go": Color(0.0, 0.68, 0.84),
-}
-
-
-func _days_since(iso: String) -> float:
-	if iso.is_empty():
-		return 999.0
-	var t := Time.get_unix_time_from_datetime_string(iso.substr(0, 19))
-	return max(0.0, (Time.get_unix_time_from_system() - t) / 86400.0)
-
-
-# ---------- city ----------
-
-func _build_city(repos: Array) -> void:
-	var by_org := {}
-	for r in repos:
-		var org: String = r.get("org", "")
-		if not by_org.has(org):
-			by_org[org] = []
-		by_org[org].append(r)
-
-	var ring := 0
-	for org in by_org:
-		var list: Array = by_org[org]
-		var radius := 14.0 + ring * 16.0
-		var tint := TURQ if ring == 0 else GOLD
-		_district_sign(org, radius, tint, ring)
-		for i in list.size():
-			var ang := TAU * float(i) / float(list.size()) + ring * 0.4
-			var pos := Vector3(cos(ang) * radius, 0, sin(ang) * radius)
-			_build_tower(list[i], pos, tint)
-		ring += 1
-	_build_heart()
-	_build_builders()
-	_build_desk()
-
-
-# ---------- effort layer ----------
-
-func _build_effort(repo: Dictionary, pos: Vector3, height: float) -> void:
-	var e: Dictionary = repo.get("effort", {})
-	if e.is_empty():
-		return
-	var commits := int(e.get("commits_7d", 0))
-	week.commits += commits
-	week.merged += int(e.get("prs_merged_7d", 0))
-	for b in e.get("builders", {}):
-		week.builders[b] = int(week.builders.get(b, 0)) + int(e.builders[b])
-
-	# bricks: this week's commits, laid on the roof one by one as you watch
-	var top := pos.y + height + 0.25
-	for i in mini(commits, 14):
-		var bk := MeshInstance3D.new()
-		var bm := BoxMesh.new()
-		bm.size = Vector3(1.9 - (i % 2) * 0.3, 0.32, 1.9 - ((i + 1) % 2) * 0.3)
-		bk.mesh = bm
-		var c := Color(1.0, 0.86, 0.5).lerp(LAVA, float(i) / 14.0)
-		bk.material_override = _mat(c, c, 1.4, 0.0)
-		var y := top + 0.2 + i * 0.36
-		bk.position = Vector3(pos.x, y + 14.0, pos.z)
-		bk.rotation.y = i * 0.25
-		add_child(bk)
-		bricks.append({"node": bk, "y": y, "delay": 1.2 + i * 0.35 + randf() * 0.4})
-
-	# scaffold rings: one per open PR, climbing the tower while the work is unmerged
-	for k in mini(int(e.get("prs_open", 0)), 4):
-		var ring := MeshInstance3D.new()
-		var tm := TorusMesh.new()
-		tm.inner_radius = 1.85
-		tm.outer_radius = 1.98
-		ring.mesh = tm
-		ring.material_override = _mat(TURQ, TURQ, 2.2, 0.0)
-		ring.position = pos
-		add_child(ring)
-		rings.append({"node": ring, "base": pos, "h": height, "phase": k * 1.7})
-
-	# CI weather: green = a calm gold halo, red = a storm that won't stop flickering
-	var ci: String = e.get("ci", "")
-	if ci == "success":
-		var halo := MeshInstance3D.new()
-		var hm := TorusMesh.new()
-		hm.inner_radius = 0.9
-		hm.outer_radius = 1.0
-		halo.mesh = hm
-		halo.material_override = _mat(GOLD, GOLD, 3.0, 0.0)
-		halo.position = Vector3(pos.x, top + 0.6 + mini(commits, 14) * 0.36 + 0.6, pos.z)
-		add_child(halo)
-		rings.append({"node": halo, "base": null, "phase": 0.0})
-	elif ci == "failure":
-		var storm := OmniLight3D.new()
-		storm.light_color = Color(1, 0.15, 0.2)
-		storm.omni_range = 7.0
-		storm.position = Vector3(pos.x, top + 2.0, pos.z)
-		add_child(storm)
-		storms.append({"light": storm, "phase": randf() * 10.0})
-		var tag := Label3D.new()
-		tag.font = UI_FONT
-		tag.text = "✖ CI RED"
-		tag.font_size = 40
-		tag.pixel_size = 0.01
-		tag.outline_size = 10
-		tag.modulate = Color(1, 0.3, 0.3)
-		tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-		tag.position = Vector3(pos.x, top + 3.0, pos.z)
-		add_child(tag)
-
-
-func _builder_color(b: String) -> Color:
-	if BUILDER_COLORS.has(b):
-		return BUILDER_COLORS[b]
-	return TURQ  # people are turquoise, like your own orb
-
-
-func _build_builders() -> void:
-	# each builder is a swarm of ink moths flying the circuit of the towers they touched this week
-	for b in week.builders:
-		var path: Array = []
-		for tw in towers:
-			var e: Dictionary = tw.repo.get("effort", {})
-			if e.get("builders", {}).has(b):
-				path.append(tw.top + Vector3(0, 1.5, 0))
-		if path.is_empty():
-			continue
-		if path.size() == 1:  # one tower: circle it
-			var c: Vector3 = path[0]
-			path = [c + Vector3(2.5, 0, 0), c + Vector3(0, 1, 2.5), c + Vector3(-2.5, 0, 0), c + Vector3(0, -0.5, -2.5)]
-		var col := _builder_color(b)
-		var n := clampi(1 + int(week.builders[b]) / 3, 1, 7)
-		for i in n:
-			var m := Node3D.new()
-			var body := MeshInstance3D.new()
-			var sm := SphereMesh.new()
-			sm.radius = 0.14
-			sm.height = 0.28
-			body.mesh = sm
-			body.material_override = _mat(col, col, 5.0, 0.0)
-			m.add_child(body)
-			for side in [-1.0, 1.0]:  # wings: two thin ink blades
-				var w := MeshInstance3D.new()
-				var wm := BoxMesh.new()
-				wm.size = Vector3(0.5, 0.02, 0.22)
-				w.mesh = wm
-				w.position.x = side * 0.3
-				w.material_override = _mat(col.darkened(0.3), col, 1.2, 0.0)
-				w.set_meta("side", side)
-				m.add_child(w)
-			var trail := CPUParticles3D.new()
-			trail.amount = 24
-			trail.lifetime = 0.9
-			trail.local_coords = false
-			trail.gravity = Vector3(0, -0.3, 0)
-			trail.initial_velocity_max = 0.1
-			var tmm := SphereMesh.new()
-			tmm.radius = 0.04
-			tmm.height = 0.08
-			tmm.material = _mat(col, col, 3.0, 0.0)
-			trail.mesh = tmm
-			m.add_child(trail)
-			if i == 0:
-				var nm := Label3D.new()
-				nm.font = UI_FONT
-				nm.text = "%s · %d" % [b, int(week.builders[b])]
-				nm.font_size = 36
-				nm.pixel_size = 0.01
-				nm.outline_size = 8
-				nm.modulate = col
-				nm.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-				nm.position.y = 0.55
-				m.add_child(nm)
-			add_child(m)
-			moths.append({"node": m, "path": path, "seg": i % path.size(), "t": randf(),
-				"speed": 0.25 + randf() * 0.2, "wobble": randf() * TAU})
-
-
-func _build_desk() -> void:
-	# DevDesk's queue as lanterns orbiting the runtime: shape only, never the words
+func _load_desk() -> Dictionary:
 	if not FileAccess.file_exists(DESK_PATH):
-		return
+		return {}
 	var parsed = JSON.parse_string(FileAccess.get_file_as_string(DESK_PATH))
-	if typeof(parsed) != TYPE_DICTIONARY:
-		return
-	desk = parsed
-	var items: Array = desk.get("items", [])
-	for i in items.size():
-		var it: Dictionary = items[i]
-		var claimed: bool = it.get("state", "") == "claimed"
-		var stale := float(it.get("age_h", 0)) > 48.0
-		var col := GOLD if claimed else (Color(1, 0.2, 0.15) if stale else Color(0.7, 0.55, 1.0))
-		var ln := MeshInstance3D.new()
-		var lm := BoxMesh.new()
-		lm.size = Vector3(0.28, 0.42, 0.28) * (1.6 if claimed else 1.0)
-		ln.mesh = lm
-		ln.material_override = _mat(col, col, 4.0 if claimed else (1.4 if stale else 2.4), 0.0)
-		add_child(ln)
-		lanterns.append({"node": ln, "r": 4.0 + (i % 5) * 1.3, "ang": TAU * float(i) / float(maxi(items.size(), 1)),
-			"h": HEART.y - 2.5 + (i % 7) * 0.8, "speed": 0.05 + (0.25 if claimed else 0.0) + randf() * 0.04,
-			"stale": stale})
-		if claimed:
-			var who := Label3D.new()
-			who.font = UI_FONT
-			who.text = "%s is on it" % it.get("agent", "an agent")
-			who.font_size = 30
-			who.pixel_size = 0.01
-			who.outline_size = 8
-			who.modulate = GOLD
-			who.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-			who.position.y = 0.6
-			ln.add_child(who)
-	var desk_sign := Label3D.new()
-	desk_sign.font = UI_FONT
-	desk_sign.text = "DEVDESK · %d on the desk · %d being worked · %d waiting 2+ days" % [
-		int(desk.get("open", 0)), int(desk.get("claimed", 0)), int(desk.get("stale_48h", 0))]
-	desk_sign.font_size = 40
-	desk_sign.pixel_size = 0.01
-	desk_sign.outline_size = 10
-	desk_sign.modulate = Color(0.8, 0.7, 1.0)
-	desk_sign.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	desk_sign.position = HEART + Vector3(0, -5.2, 0)
-	add_child(desk_sign)
+	return parsed if typeof(parsed) == TYPE_DICTIONARY else {}
 
 
-func _animate_effort(delta: float, t: float) -> void:
-	for bk in bricks:
-		if bk.delay > 0.0:
-			bk.delay -= delta
-			continue
-		var n: MeshInstance3D = bk.node
-		n.position.y = lerpf(n.position.y, bk.y, clampf(delta * 6.0, 0.0, 1.0))
-	for r in rings:
-		var n: MeshInstance3D = r.node
-		if r.base == null:
-			n.rotate_y(delta * 1.2)
-			continue
-		var base: Vector3 = r.base
-		n.position = base + Vector3(0, (0.5 + 0.5 * sin(t * 0.6 + r.phase)) * r.h, 0)
-		n.rotation.z = sin(t * 0.8 + r.phase) * 0.12
-	for st in storms:
-		var l: OmniLight3D = st.light
-		var flick := sin(t * 23.0 + st.phase) * sin(t * 7.0 + st.phase * 2.0)
-		l.light_energy = 0.4 + (3.5 if not calm_motion and flick > 0.7 else 0.0)
-	for m in moths:
-		var path: Array = m.path
-		m.t += delta * m.speed
-		if m.t >= 1.0:
-			m.t -= 1.0
-			m.seg = (m.seg + 1) % path.size()
-		var a: Vector3 = path[m.seg]
-		var b: Vector3 = path[(m.seg + 1) % path.size()]
-		var mid := (a + b) * 0.5 + Vector3(0, 3.0, 0)  # arc between towers
-		var u: float = m.t
-		var p := a.lerp(mid, u).lerp(mid.lerp(b, u), u)
-		p += Vector3(sin(t * 3.0 + m.wobble), cos(t * 2.3 + m.wobble) * 0.6, cos(t * 2.7 + m.wobble)) * 0.35
-		var node: Node3D = m.node
-		if node.position.distance_to(p) > 0.01 and absf((p - node.position).normalized().y) < 0.98:
-			node.look_at(p, Vector3.UP)
-		node.position = p
-		for w in node.get_children():
-			if w.has_meta("side"):
-				w.rotation.z = w.get_meta("side") * sin(t * 26.0 + m.wobble) * 0.9
-	for ln in lanterns:
-		ln.ang += delta * ln.speed
-		var n: MeshInstance3D = ln.node
-		n.position = HEART + Vector3(cos(ln.ang) * ln.r, ln.h - HEART.y + sin(t + ln.ang) * 0.3, sin(ln.ang) * ln.r)
-		if ln.stale:
-			n.visible = true if calm_motion else fmod(t * 1.3 + ln.ang, 2.0) > 0.25
-			# n.visible = fmod(t * 1.3 + ln.ang, 2.0) > 0.25
+func _repo_id(r: Dictionary) -> String:
+	return str(r.get("org", "")) + "/" + str(r.get("name", ""))
 
 
-func _build_heart() -> void:
-	# the trust engine hangs over the city; every tower is threaded to it
-	var core := MeshInstance3D.new()
-	var sm := SphereMesh.new()
-	sm.radius = 1.4
-	sm.height = 2.8
-	core.mesh = sm
-	core.material_override = _mat(Color(1, 0.95, 0.85), GOLD, 5.0, 0.0)
-	core.position = HEART
-	add_child(core)
-	var hl := OmniLight3D.new()
-	hl.light_color = GOLD
-	hl.light_energy = 2.5
-	hl.omni_range = 26.0
-	hl.position = HEART
-	add_child(hl)
-	var heart_label := Label3D.new()
-	heart_label.font = UI_FONT
-	heart_label.text = "SIGNAL HUB / visualized repo activity"
-	heart_label.font_size = 52
-	heart_label.pixel_size = 0.01
-	heart_label.outline_size = 12
-	heart_label.modulate = GOLD
-	heart_label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	heart_label.position = HEART + Vector3(0, 2.4, 0)
-	add_child(heart_label)
-	for tw in towers:
-		var top: Vector3 = tw.top
-		var heat: float = tw.heat
-		_filament(top, HEART, Color(tw.color, 0.25 + heat * 0.5), 0.2 + heat * 1.6)
-		# receipts: light runs from the repo up to the runtime — fresher repos send more, faster
-		for k in 1 + int(heat * 3.0):
-			var p := MeshInstance3D.new()
-			var pm := SphereMesh.new()
-			pm.radius = 0.12
-			pm.height = 0.24
-			p.mesh = pm
-			p.material_override = _mat(tw.color, tw.color, 6.0, 0.0)
-			add_child(p)
-			pulses.append({"node": p, "from": top, "to": HEART, "t": randf(), "speed": 0.08 + heat * 0.25})
+func _days_since_push(r: Dictionary) -> float:
+	var pushed := str(r.get("pushed", ""))
+	if pushed.length() < 10:
+		return 365.0
+	var t := Time.get_unix_time_from_datetime_string(pushed)
+	var now := Time.get_unix_time_from_system()
+	return maxf(0.0, (now - t) / 86400.0)
 
 
-func _filament(a: Vector3, b: Vector3, color: Color, energy: float) -> void:
-	var f := MeshInstance3D.new()
-	var bm := BoxMesh.new()
-	var len := a.distance_to(b)
-	bm.size = Vector3(0.04, 0.04, len)
-	f.mesh = bm
-	var m := _mat(color, color, energy, 0.0)
-	m.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	f.material_override = m
-	add_child(f)
-	f.position = (a + b) * 0.5
-	f.look_at(b, Vector3.UP if absf((b - a).normalized().dot(Vector3.UP)) < 0.99 else Vector3.RIGHT)
+func _setup_model() -> void:
+	model = BlackoutModel.new()
+	var ids: Array = []
+	var holds := {}
+	for r in repos:
+		var id := _repo_id(r)
+		ids.append(id)
+		# Recently pushed repos hold their light longer: live code is warm code.
+		var d := _days_since_push(r)
+		var bonus: float = BlackoutModel.HOLD_RECENCY_MAX_S * clampf(1.0 - d / 30.0, 0.0, 1.0)
+		if bool(r.get("archived", false)):
+			bonus = 0.0
+		holds[id] = BlackoutModel.HOLD_BASE_S + bonus
+	model.setup(ids, holds)
 
 
-func _district_sign(org: String, radius: float, tint: Color, ring: int) -> void:
-	var l := Label3D.new()
-	l.font = UI_FONT
-	l.text = org.to_upper()
-	l.font_size = 160
-	l.modulate = Color(tint, 0.18)
-	l.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	l.position = Vector3(0, 10 + ring * 3, -radius - 6)
-	l.no_depth_test = false
-	add_child(l)
+# ───────────────────────── world ─────────────────────────
 
-
-func _build_tower(repo: Dictionary, pos: Vector3, tint: Color) -> void:
-	var days := _days_since(repo.get("pushed", ""))
-	var archived: bool = repo.get("archived", false)
-	var height := clampf(2.4 + log(float(repo.get("size", 1)) + 1.0) * 0.35, 2.4, 6.0)
-	var heat := clampf(1.0 - days / 21.0, 0.0, 1.0)  # fresh pushes glow hottest
-	var color := DIM if archived else tint
-
-	var body := StaticBody3D.new()
-	body.position = pos
-	var col := CollisionShape3D.new()
-	var shape := BoxShape3D.new()
-	shape.size = Vector3(2.4, height, 2.4)
-	col.shape = shape
-	col.position.y = height / 2.0
-	body.add_child(col)
-
-	# warm stucco studio, sized by the public repo snapshot
-	var core := MeshInstance3D.new()
-	var box := BoxMesh.new()
-	box.size = shape.size
-	core.mesh = box
-	core.position.y = height / 2.0
-	core.material_override = _mat(Color(0.83, 0.67, 0.43), Color.BLACK, 0.0, 0.0)
-	body.add_child(core)
-
-	# glowing edges / floor bands — brighter the fresher the repo
-	var bands := 1
-	for b in bands:
-		var band := MeshInstance3D.new()
-		var bm := BoxMesh.new()
-		bm.size = Vector3(3.0, 0.18, 3.0)
-		band.mesh = bm
-		band.position.y = height - 0.3 + b * 0.0
-		band.material_override = _mat(color, color, 0.3 + heat * 1.2, 0.0)
-		body.add_child(band)
-
-	# beacon on top
-	var beacon := OmniLight3D.new()
-	beacon.light_color = color
-	beacon.light_energy = 0.5 + heat * 3.0
-	beacon.omni_range = 6.0 + heat * 6.0
-	beacon.position.y = height + 0.8
-	body.add_child(beacon)
-
-	var full := "%s/%s" % [repo.get("org", ""), repo.get("name", "")]
-	var is_self := full == self_repo
-
-	# the repo's name, big enough to read from the street
-	var label := Label3D.new()
-	label.font = UI_FONT
-	label.text = repo.get("name", "?")
-	label.font_size = 72
-	label.pixel_size = 0.01
-	label.outline_size = 14
-	label.modulate = color.lightened(0.35)
-	label.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	label.position.y = height + 1.6
-	body.add_child(label)
-
-	# language cap: the roof is painted in the repo's language
-	var lang: String = repo.get("lang", "")
-	if lang != "":
-		var cap := MeshInstance3D.new()
-		var cm := BoxMesh.new()
-		cm.size = Vector3(2.6, 0.25, 2.6)
-		cap.mesh = cm
-		cap.position.y = height + 0.12
-		var lc: Color = LANG_COLORS.get(lang, Color(0.8, 0.8, 0.85))
-		cap.material_override = _mat(lc, lc, 1.6, 0.0)
-		body.add_child(cap)
-
-	# ticker: the tower scrolls its own last commit, facing the street
-	var msg: String = repo.get("commit", "")
-	if msg == "":
-		msg = repo.get("desc", "")
-	if msg != "":
-		var tk := Label3D.new()
-		tk.font = UI_FONT
-		tk.font_size = 52
-		tk.pixel_size = 0.01
-		tk.outline_size = 12
-		tk.modulate = Color(1, 0.95, 0.8)
-		tk.billboard = BaseMaterial3D.BILLBOARD_FIXED_Y
-		var toward := -pos.normalized() if pos.length() > 0.1 else Vector3.FORWARD
-		tk.position = toward * 1.5 + Vector3(0, minf(height * 0.5, 3.0), 0)
-		body.add_child(tk)
-		tickers.append({"label": tk, "text": "   ▸ " + msg + "   ", "off": randi() % 20})
-
-	if is_self:  # this game is a repo too — and you're standing in it
-		var crown := Label3D.new()
-		crown.font = UI_FONT
-		crown.text = "★ YOU ARE IN THIS REPO ★"
-		crown.font_size = 48
-		crown.pixel_size = 0.01
-		crown.outline_size = 10
-		crown.modulate = GOLD
-		crown.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-		crown.position.y = height + 2.6
-		body.add_child(crown)
-		self_pos = pos
-
-	add_child(body)
-	towers.append({"node": body, "repo": repo, "pos": pos, "top": pos + Vector3(0, height + 0.3, 0), "heat": heat, "color": color})
-	_build_effort(repo, pos, height)
-
-	# orbs: one per open issue/PR (named, when the data has titles), plus one for showing up
-	var items: Array = repo.get("items", [])
-	var n := maxi(int(repo.get("issues", 0)), items.size()) + 1
-	for k in n:
-		var a := TAU * float(k) / float(n)
-		var opos := pos + Vector3(cos(a) * 3.0, 1.2 + (k % 3) * 0.9, sin(a) * 3.0)
-		var item = items[k - 1] if k > 0 and k - 1 < items.size() else null
-		_spawn_orb(opos, LAVA if k > 0 else GOLD, repo, item)
-
-
-func _spawn_orb(at: Vector3, color: Color, repo: Dictionary, item) -> void:
-	var orb := Area3D.new()
-	orb.position = at
-	var col := CollisionShape3D.new()
-	var s := SphereShape3D.new()
-	s.radius = 0.55
-	col.shape = s
-	orb.add_child(col)
-	var m := MeshInstance3D.new()
-	var sm := SphereMesh.new()
-	sm.radius = 0.3
-	sm.height = 0.6
-	m.mesh = sm
-	m.material_override = _mat(color, color, 4.0, 0.0)
-	orb.add_child(m)
-	orb.set_meta("repo", repo.get("name", "the strip"))
-	if item != null:
-		orb.set_meta("item", item)
-		var tag := Label3D.new()
-		tag.font = UI_FONT
-		tag.text = "%s#%d" % ["PR " if item.get("pr", false) else "", int(item.get("n", 0))]
-		tag.font_size = 28
-		tag.pixel_size = 0.01
-		tag.outline_size = 6
-		tag.modulate = color.lightened(0.4)
-		tag.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-		tag.position.y = 0.6
-		orb.add_child(tag)
-	orb.set_meta("base_y", at.y)
-	orb.set_meta("phase", randf() * TAU)
-	orb.body_entered.connect(_on_orb.bind(orb))
-	add_child(orb)
-	orbs.append(orb)
-	total_orbs += 1
-
-
-# ---------- player ----------
-
-func _build_player() -> void:
-	player = CharacterBody3D.new()
-	player.position = Vector3(0, 1.5, 0)
-	var col := CollisionShape3D.new()
-	var s := SphereShape3D.new()
-	s.radius = 0.6
-	col.shape = s
-	player.add_child(col)
-
-	# SOLO: the estate's original road correspondent.
-	var portrait := Sprite3D.new()
-	portrait.texture = SOLO_TEXTURE
-	portrait.pixel_size = 0.0022
-	portrait.billboard = BaseMaterial3D.BILLBOARD_ENABLED
-	portrait.alpha_cut = SpriteBase3D.ALPHA_CUT_DISCARD
-	portrait.alpha_scissor_threshold = 0.15
-	portrait.shaded = false
-	portrait.position.y = 0.85
-	player.add_child(portrait)
-	var halo := CPUParticles3D.new()
-	halo.amount = 6
-	halo.lifetime = 1.2
-	halo.emission_shape = CPUParticles3D.EMISSION_SHAPE_SPHERE
-	halo.emission_sphere_radius = 0.9
-	halo.gravity = Vector3.ZERO
-	halo.initial_velocity_min = 0.1
-	halo.initial_velocity_max = 0.4
-	var hm := SphereMesh.new()
-	hm.radius = 0.05
-	hm.height = 0.1
-	hm.material = _mat(GOLD, GOLD, 4.0, 0.0)
-	halo.mesh = hm
-	player.add_child(halo)
-	var light := OmniLight3D.new()
-	light.light_color = TURQ
-	light.light_energy = 1.5
-	light.omni_range = 7.0
-	player.add_child(light)
-	add_child(player)
-	if self_pos != null:  # start at the door of this game's own repo
-		var sp: Vector3 = self_pos
-		player.position = sp + (-sp.normalized()) * 4.0 + Vector3(0, 1.5, 0)
+func _build_environment() -> void:
+	var env := Environment.new()
+	env.background_mode = Environment.BG_COLOR
+	env.background_color = COL_BG
+	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	env.ambient_light_color = Color(0.10, 0.11, 0.14)
+	env.ambient_light_energy = 0.9
+	var we := WorldEnvironment.new()
+	we.environment = env
+	add_child(we)
 
 	cam = Camera3D.new()
-	cam.fov = 65
+	cam.position = Vector3(0, 11, 15)
+	cam.rotation_degrees = Vector3(-34, 0, 0)
+	cam.fov = 58
 	add_child(cam)
-	cam.position = player.position + Vector3(0, 10, 14)
-	cam.look_at(player.position)
+
+	# ground
+	var ground := MeshInstance3D.new()
+	var pm := PlaneMesh.new()
+	pm.size = Vector2(400, 120)
+	ground.mesh = pm
+	var gm := StandardMaterial3D.new()
+	gm.albedo_color = Color(0.016, 0.016, 0.022)
+	gm.roughness = 0.9
+	ground.material_override = gm
+	add_child(ground)
+
+	# grid lines: faint gold power lines along the strip
+	var grid := MeshInstance3D.new()
+	var im := ImmediateMesh.new()
+	var lm := StandardMaterial3D.new()
+	lm.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	lm.albedo_color = Color(COL_GOLD, 0.16)
+	im.surface_begin(Mesh.PRIMITIVE_LINES, lm)
+	for i in range(-28, 29):
+		im.surface_add_vertex(Vector3(i * 7.0, 0.012, -40))
+		im.surface_add_vertex(Vector3(i * 7.0, 0.012, 40))
+	for j in range(-5, 6):
+		im.surface_add_vertex(Vector3(-200, 0.012, j * 7.0))
+		im.surface_add_vertex(Vector3(200, 0.012, j * 7.0))
+	im.surface_end()
+	grid.mesh = im
+	add_child(grid)
 
 
-func _physics_process(delta: float) -> void:
-	var input := Input.get_vector("mv_left", "mv_right", "mv_fwd", "mv_back")
-	if autopilot and not orbs.is_empty():  # `-- --demo`: attract mode, drives to the nearest orb
-		var near: Area3D = orbs[0]
-		for o in orbs:
-			if o.position.distance_to(player.position) < near.position.distance_to(player.position):
-				near = o
-		var to := near.position - player.position
-		input = Vector2(to.x, to.z).normalized()
-		if player.get_slide_collision_count() > 0 and Vector2(player.get_real_velocity().x, player.get_real_velocity().z).length() < SPEED * 0.5:
-			input = input.rotated(1.3)  # blocked by a tower: slide round it
-		if to.y > 0.8 and player.is_on_floor():
-			player.velocity.y = JUMP
-	var v := player.velocity
-	v.x = input.x * SPEED
-	v.z = input.y * SPEED
-	if player.is_on_floor():
-		if Input.is_action_just_pressed("mv_jump"):
-			v.y = JUMP
-	else:
-		v.y -= GRAVITY * delta
-	player.velocity = v
-	player.move_and_slide()
-	if player.position.y < -10:
-		player.position = Vector3(0, 2, 0)
-		player.velocity = Vector3.ZERO
+func _tower_height(r: Dictionary) -> float:
+	var size := float(r.get("size", 10))
+	return clampf(2.5 + log(maxf(size, 2.0)) * 1.35, 2.5, 14.0)
 
 
-func _process(delta: float) -> void:
-	var t := Time.get_ticks_msec() / 1000.0
-	for orb in orbs:
-		orb.position.y = orb.get_meta("base_y") + sin(t * 2.0 + orb.get_meta("phase")) * 0.25
-		orb.rotate_y(delta * 2.0)
+func _build_city() -> void:
+	var n := repos.size()
+	var start_x := -((n - 1) * TOWER_GAP) / 2.0
+	for i in n:
+		var r: Dictionary = repos[i]
+		var id := _repo_id(r)
+		var h := _tower_height(r)
+		var pos := Vector3(start_x + i * TOWER_GAP, 0, -4.0 if i % 2 == 0 else 2.0)
 
-	var target := player.position + Vector3(0, 10, 14)
-	cam.position = cam.position.lerp(target, clampf(delta * 4.0, 0.0, 1.0))
-	cam.look_at(player.position + Vector3(0, 1, 0))
+		var root := Node3D.new()
+		root.position = pos
+		add_child(root)
 
-	fever = lerpf(fever, float(collected) / max(1.0, float(total_orbs)), delta * 1.5)
-	if fever_mat:
-		fever_mat.set_shader_parameter("fever", 0.0 if calm_motion else fever)
-		fever_mat.set_shader_parameter("t", t)
-	cam.fov = 65.0 if calm_motion else 65.0 + sin(t * 0.9) * 6.0 * fever
-	if not calm_motion:
-		cam.rotate_object_local(Vector3.FORWARD, sin(t * 0.7) * 0.06 * fever)
-	if dispatch_timer > 0.0:
-		dispatch_timer -= delta
-		dispatch.modulate.a = clampf(dispatch_timer, 0.0, 1.0)
+		var body := MeshInstance3D.new()
+		var bm := BoxMesh.new()
+		bm.size = Vector3(2.6, h, 2.6)
+		body.mesh = bm
+		body.position = Vector3(0, h / 2.0, 0)
+		var body_mat := StandardMaterial3D.new()
+		body_mat.albedo_color = Color(0.045, 0.048, 0.062)
+		body_mat.roughness = 0.65
+		body_mat.emission_enabled = true
+		body_mat.emission = COL_GOLD
+		body_mat.emission_energy_multiplier = 0.0
+		body.material_override = body_mat
+		root.add_child(body)
 
-	_animate_effort(delta, t)
-	for pl in pulses:
-		pl.t = fmod(pl.t + delta * pl.speed, 1.0)
-		pl.node.position = pl.from.lerp(pl.to, pl.t)
-	ticker_clock += delta
-	if ticker_clock > 0.14:
-		ticker_clock = 0.0
-		for tk in tickers:
-			var txt: String = tk.text
-			tk.off = (tk.off + 1) % txt.length()
-			tk.label.text = (txt + txt).substr(tk.off, 24)
+		var cap := MeshInstance3D.new()
+		var cm := BoxMesh.new()
+		cm.size = Vector3(2.75, 0.22, 2.75)
+		cap.mesh = cm
+		cap.position = Vector3(0, h + 0.11, 0)
+		var cap_mat := StandardMaterial3D.new()
+		cap_mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+		cap_mat.albedo_color = Color(COL_CYAN, 0.18)
+		cap.material_override = cap_mat
+		root.add_child(cap)
 
-	if not finished:
-		elapsed += delta
-	hud_time.text = "%.1fs" % elapsed
-	hud_count.text = "ORBS  %d / %d" % [collected, total_orbs]
-	_update_card()
-
-
-func _unhandled_input(event: InputEvent) -> void:
-	if event.is_action_pressed("toggle_motion"):
-		_toggle_motion()
-	if event.is_action_pressed("restart_run"):
-		get_tree().reload_current_scene()
-	if event.is_action_pressed("open_repo") and near_repo != null:
-		OS.shell_open(near_repo.get("url", ""))
+		towers[id] = {"node": root, "body_mat": body_mat, "cap_mat": cap_mat,
+				"pos": pos, "repo": r, "height": h}
+		tower_order.append(id)
 
 
-func _on_orb(body: Node, orb: Area3D) -> void:
-	if body != player or not is_instance_valid(orb) or not orbs.has(orb):
-		return
-	orbs.erase(orb)
-	orb.queue_free()
-	collected += 1
-	if not calm_motion:
-		splats.splat(true)
-	var repo_name: String = orb.get_meta("repo", "the strip")
-	if orb.has_meta("item"):
-		var it: Dictionary = orb.get_meta("item")
-		_say("Pocketed %s#%d off %s: \"%s\". It's still open out there. Somebody should close it." % [
-			"PR " if it.get("pr", false) else "issue ", int(it.get("n", 0)), repo_name, it.get("title", "")])
-	else:
-		_say(DISPATCHES[randi() % DISPATCHES.size()].replace("{repo}", repo_name))
-	if collected >= total_orbs and not finished:
-		finished = true
-		banner.text = "RUN COMPLETE.  %.1fs\nR TO RIDE AGAIN" % elapsed
-		banner.visible = true
-		print("=== SOLO RUN COMPLETE in %.1fs ===" % elapsed)
+func _build_player() -> void:
+	player = Node3D.new()
+	player.position = Vector3(0, 0.7, 7)
+	add_child(player)
+
+	var orb := MeshInstance3D.new()
+	var sm := SphereMesh.new()
+	sm.radius = 0.42
+	sm.height = 0.84
+	orb.mesh = sm
+	var om := StandardMaterial3D.new()
+	om.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	om.albedo_color = COL_GOLD
+	om.emission_enabled = true
+	om.emission = COL_GOLD
+	om.emission_energy_multiplier = 2.2
+	orb.material_override = om
+	player.add_child(orb)
+
+	player_light = OmniLight3D.new()
+	player_light.light_color = COL_GOLD
+	player_light.light_energy = 2.4
+	player_light.omni_range = 9.0
+	player.add_child(player_light)
 
 
-# ---------- HUD ----------
+# ───────────────────────── hud ─────────────────────────
 
-func _build_hud() -> void:
-	var ui := CanvasLayer.new()
-	add_child(ui)
-
-	hud_title = _label("SOLO / MESH CITY", 28, GOLD)
-	hud_title.position = Vector2(20, 14)
-	ui.add_child(hud_title)
-	hud_count = _label("", 20, TURQ)
-	hud_count.position = Vector2(20, 52)
-	ui.add_child(hud_count)
-	hud_time = _label("", 20, Color(0.85, 0.85, 0.9))
-	hud_time.position = Vector2(20, 78)
-	ui.add_child(hud_time)
-	hud_data = _label("", 13, Color(0.7, 0.72, 0.78))
-	hud_data.position = Vector2(20, 104)
-	ui.add_child(hud_data)
-	hud_effort = _label("", 14, Color(1.0, 0.8, 0.55))
-	hud_effort.position = Vector2(20, 124)
-	ui.add_child(hud_effort)
-	var help := _label("WASD / arrows: move  |  SPACE: jump  |  E: repo  |  M: motion  |  R: restart", 14, Color(1.0, 0.94, 0.80))
-	help.anchor_top = 1.0
-	help.anchor_bottom = 1.0
-	help.position = Vector2(20, -30)
-	ui.add_child(help)
-
-	card = PanelContainer.new()
-	var sb := StyleBoxFlat.new()
-	sb.bg_color = Color(0.02, 0.025, 0.03, 0.88)
-	sb.border_color = GOLD
-	sb.set_border_width_all(2)
-	sb.set_corner_radius_all(10)
-	sb.set_content_margin_all(16)
-	card.add_theme_stylebox_override("panel", sb)
-	card.anchor_left = 1.0
-	card.anchor_right = 1.0
-	card.offset_left = -380
-	card.offset_right = -20
-	card.offset_top = 20
-	var vb := VBoxContainer.new()
-	card_title = _label("", 22, GOLD)
-	card_body = _label("", 15, Color(0.85, 0.88, 0.9))
-	card_body.autowrap_mode = TextServer.AUTOWRAP_WORD
-	card_body.custom_minimum_size = Vector2(340, 0)
-	vb.add_child(card_title)
-	vb.add_child(card_body)
-	card.add_child(vb)
-	card.visible = false
-	ui.add_child(card)
-
-	dispatch = _label("", 18, Color(1, 0.95, 0.85))
-	dispatch.anchor_left = 0.5
-	dispatch.anchor_right = 0.5
-	dispatch.anchor_top = 1.0
-	dispatch.anchor_bottom = 1.0
-	dispatch.offset_left = -360
-	dispatch.offset_right = 360
-	dispatch.offset_top = -110
-	dispatch.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	dispatch.autowrap_mode = TextServer.AUTOWRAP_WORD
-	ui.add_child(dispatch)
-
-	banner = _label("", 32, GOLD)
-	banner.set_anchors_preset(Control.PRESET_CENTER)
-	banner.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	banner.offset_left = -400
-	banner.offset_right = 400
-	banner.visible = false
-	ui.add_child(banner)
-
-	# fever-dream post layer + ink splats: above the world, below the HUD
-	var fx := CanvasLayer.new()
-	fx.layer = 0
-	add_child(fx)
-	ui.layer = 1
-	var rect := ColorRect.new()
-	fever_overlay = rect
-	rect.visible = not calm_motion
-	rect.set_anchors_preset(Control.PRESET_FULL_RECT)
-	rect.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	var sh := Shader.new()
-	sh.code = FEVER_SHADER
-	fever_mat = ShaderMaterial.new()
-	fever_mat.shader = sh
-	rect.material = fever_mat
-	fx.add_child(rect)
-	splats = SplatLayer.new()
-	splats.set_anchors_preset(Control.PRESET_FULL_RECT)
-	splats.mouse_filter = Control.MOUSE_FILTER_IGNORE
-	fx.add_child(splats)
-	splats.visible = not calm_motion
-	motion_button = Button.new()
-	motion_button.text = "Motion: calm [M]"
-	motion_button.position = Vector2(20, 150)
-	motion_button.pressed.connect(_toggle_motion)
-	motion_button.add_theme_font_override("font", UI_FONT)
-	ui.add_child(motion_button)
-	var course_button := Button.new()
-	course_button.name = "ProofCourseButton"
-	course_button.text = "Solo's Proof Course"
-	course_button.add_theme_font_override("font", UI_FONT)
-	course_button.position = Vector2(20, 192)
-	course_button.custom_minimum_size = Vector2(210, 40)
-	course_button.tooltip_text = "Leave this city run and open the recorded flight course."
-	course_button.pressed.connect(func():
-		get_tree().change_scene_to_file("res://proof_course.tscn"))
-	ui.add_child(course_button)
-	_say("SOLO, reporting from the repo strip. Collect the signals. Find the stories. Bring back receipts.")
-
-
-func _update_card() -> void:
-	var best = null
-	var best_d := INFO_RADIUS
-	for t in towers:
-		var d := Vector2(player.position.x - t.pos.x, player.position.z - t.pos.z).length()
-		if d < best_d:
-			best_d = d
-			best = t.repo
-	near_repo = best
-	if best == null:
-		card.visible = false
-		return
-	var days := _days_since(best.get("pushed", ""))
-	var fresh := "today" if days < 1.0 else "%d days ago" % int(days)
-	card_title.text = "%s / %s" % [best.get("org", ""), best.get("name", "")]
-	var lines := [best.get("desc", "")]
-	var lang: String = best.get("lang", "")
-	lines.append("%s  ·  last push %s" % [lang if lang != "" else "—", fresh])
-	var commit: String = best.get("commit", "")
-	if commit != "":
-		lines.append("last commit: \"%s\" (%s)" % [commit, _ago(best.get("commit_at", best.get("pushed", "")))])
-	var ef: Dictionary = best.get("effort", {})
-	if not ef.is_empty():
-		var bl := []
-		for b in ef.get("builders", {}):
-			bl.append("%s %d" % [b, int(ef.builders[b])])
-		lines.append("this week: %d commits%s · %d PRs merged · CI %s" % [
-			int(ef.get("commits_7d", 0)), (" (" + ", ".join(PackedStringArray(bl)) + ")") if not bl.is_empty() else "",
-			int(ef.get("prs_merged_7d", 0)), {"success": "✓", "failure": "✖ red"}.get(ef.get("ci", ""), "—")])
-	var topics: Array = best.get("topics", [])
-	if not topics.is_empty():
-		lines.append("#" + "  #".join(PackedStringArray(topics)))
-	lines.append("open issues/PRs: %d%s" % [int(best.get("issues", 0)), "   [archived]" if best.get("archived", false) else ""])
-	var items: Array = best.get("items", [])
-	for i in mini(items.size(), 3):
-		lines.append("  · %s#%d %s" % ["PR " if items[i].get("pr", false) else "", int(items[i].get("n", 0)), items[i].get("title", "")])
-	if "%s/%s" % [best.get("org", ""), best.get("name", "")] == self_repo:
-		lines.append("★ this is the game you're playing")
-	lines.append("[E] open on GitHub")
-	card_body.text = "\n".join(lines)
-	card.visible = true
-
-
-# ---------- helpers ----------
-
-func _label(text: String, size: int, color: Color) -> Label:
+func _mk_label(size: int, color: Color) -> Label:
 	var l := Label.new()
-	l.text = text
-	l.add_theme_font_override("font", UI_FONT)
+	l.add_theme_font_override("font", font)
 	l.add_theme_font_size_override("font_size", size)
 	l.add_theme_color_override("font_color", color)
-	l.add_theme_color_override("font_outline_color", Color.BLACK)
-	l.add_theme_constant_override("outline_size", 6)
 	return l
 
 
-func _mat(albedo: Color, emission: Color, energy: float, metallic: float) -> StandardMaterial3D:
-	var m := StandardMaterial3D.new()
-	m.albedo_color = albedo
-	m.metallic = metallic
-	m.roughness = 0.35
-	if energy > 0.0:
-		m.emission_enabled = true
-		m.emission = emission
-		m.emission_energy_multiplier = energy
-	return m
+func _build_hud() -> void:
+	hud = CanvasLayer.new()
+	add_child(hud)
 
-func _say(text: String) -> void:
-	dispatch.text = text
-	dispatch_timer = 4.0
-	dispatch.modulate.a = 1.0
+	var top := VBoxContainer.new()
+	top.position = Vector2(18, 14)
+	hud.add_child(top)
 
+	var charge_row := HBoxContainer.new()
+	top.add_child(charge_row)
+	var ct := _mk_label(15, COL_GOLD)
+	ct.text = "CHARGE"
+	charge_row.add_child(ct)
 
-# ---------- gonzo layer (original writing, original art) ----------
+	charge_back = ColorRect.new()
+	charge_back.color = Color(1, 1, 1, 0.08)
+	charge_back.custom_minimum_size = Vector2(220, 10)
+	charge_back.position = Vector2(18, 44)
+	hud.add_child(charge_back)
+	charge_fill = ColorRect.new()
+	charge_fill.color = COL_GOLD
+	charge_fill.custom_minimum_size = Vector2(220, 10)
+	charge_fill.position = Vector2(18, 44)
+	hud.add_child(charge_fill)
 
-const DISPATCHES := [
-	"{repo} was leaking light from every floor. Nobody on the strip would admit they'd pushed to it.",
-	"Grabbed the orb off {repo}. It screamed in JSON. I screamed back in YAML.",
-	"The CI runner at {repo} looked at me like I owed it money. Maybe I did.",
-	"{repo} had open issues breeding in the dark. I pocketed one and kept driving.",
-	"Somewhere behind {repo} a merge conflict was howling. Best not to look directly at it.",
-	"The ink was coming up through the floor now. {repo} didn't seem to mind.",
-	"Every tower on this strip runs on coffee and unpaid technical debt. {repo} runs on both, twice.",
-	"I asked {repo} for its README. It handed me a prophecy.",
-	"The agents at {repo} kept whispering about receipts. I gave them one. It was blank.",
-	"{repo}: green checks, red eyes. Nobody sleeps on the strip.",
-]
+	voltage_label = _mk_label(16, COL_CYAN)
+	voltage_label.position = Vector2(18, 62)
+	hud.add_child(voltage_label)
 
-const FEVER_SHADER := """
-shader_type canvas_item;
-uniform sampler2D screen_tex : hint_screen_texture, filter_linear;
-uniform float fever = 0.0;
-uniform float t = 0.0;
+	lit_label = _mk_label(16, COL_INK)
+	lit_label.position = Vector2(18, 86)
+	hud.add_child(lit_label)
 
-float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+	timer_label = _mk_label(16, COL_DIM)
+	timer_label.position = Vector2(18, 110)
+	hud.add_child(timer_label)
 
-void fragment() {
-	vec2 uv = SCREEN_UV;
-	float f = 0.15 + fever;
-	// the warp: the floor breathes, the walls melt
-	uv.x += sin(uv.y * 9.0 + t * 1.7) * 0.006 * f;
-	uv.y += cos(uv.x * 7.0 + t * 1.3) * 0.006 * f;
-	// chromatic split: the strip never quite lines up
-	float split = 0.0025 + 0.012 * fever;
-	vec3 c;
-	c.r = texture(screen_tex, uv + vec2(split, 0.0)).r;
-	c.g = texture(screen_tex, uv).g;
-	c.b = texture(screen_tex, uv - vec2(split, 0.0)).b;
-	// ink-wash: crush shadows to ink, push highlights to acid
-	float lum = dot(c, vec3(0.299, 0.587, 0.114));
-	c = mix(c, vec3(0.04, 0.02, 0.02), smoothstep(0.12, 0.0, lum) * 0.8);
-	c = mix(c, c * vec3(1.15, 0.85, 1.2), fever * 0.6);
-	// paper grain + pen hatching
-	float grain = hash(floor(SCREEN_UV * 900.0) + floor(t * 12.0)) - 0.5;
-	float hatch = step(0.82, fract((SCREEN_UV.x + SCREEN_UV.y) * 260.0)) * smoothstep(0.25, 0.05, lum);
-	c += grain * 0.06;
-	c *= 1.0 - hatch * 0.35;
-	// vignette closing in as the fever climbs
-	float v = smoothstep(0.95 - 0.25 * fever, 0.35, distance(SCREEN_UV, vec2(0.5)));
-	c *= mix(0.35, 1.0, v);
-	COLOR = vec4(c, 1.0);
-}
-"""
+	chain_label = _mk_label(14, COL_DIM)
+	chain_label.position = Vector2(18, 134)
+	hud.add_child(chain_label)
 
+	var controls := _mk_label(13, COL_DIM)
+	controls.text = "WASD/arrows move  ·  SPACE surge  ·  E open repo  ·  M motion  ·  R restart"
+	controls.set_anchors_preset(Control.PRESET_BOTTOM_LEFT)
+	controls.position = Vector2(18, -30)
+	hud.add_child(controls)
 
-class SplatLayer extends Control:
-	## Procedural ink splats: a gnarled blob, flung droplets, and drip trails.
-	var items: Array = []
+	card_panel = PanelContainer.new()
+	card_panel.set_anchors_preset(Control.PRESET_BOTTOM_RIGHT)
+	card_panel.position = Vector2(-340, -130)
+	card_panel.custom_minimum_size = Vector2(320, 0)
+	card_panel.visible = false
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = Color(0.055, 0.059, 0.075, 0.94)
+	sb.border_color = Color(COL_GOLD, 0.5)
+	sb.set_border_width_all(1)
+	sb.set_content_margin_all(12)
+	card_panel.add_theme_stylebox_override("panel", sb)
+	card_label = _mk_label(13, COL_INK)
+	card_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	card_panel.add_child(card_label)
+	hud.add_child(card_panel)
 
-	func splat(fresh: bool) -> void:
-		var vp := get_viewport_rect().size
-		if vp.x < 1.0:
-			vp = Vector2(1280, 720)
-		var edge := randf() < 0.7
-		var pos := Vector2(randf() * vp.x, randf() * vp.y)
-		if edge:  # splats crowd the margins like a hurried sketchbook
-			pos = Vector2([randf() * 0.18, 0.82 + randf() * 0.18][randi() % 2] * vp.x, randf() * vp.y)
-		var col := Color(0.04, 0.02, 0.02, 0.85) if randf() < 0.65 else Color(0.72, 0.04, 0.07, 0.8)
-		var r := randf_range(26.0, 70.0) * (1.4 if fresh else 1.0)
-		var pts := PackedVector2Array()
-		var n := 26
-		for i in n:
-			var a := TAU * float(i) / float(n)
-			var rr := r * randf_range(0.55, 1.25)
-			if randi() % 5 == 0:
-				rr *= randf_range(1.4, 2.2)  # spikes where the pen dug in
-			pts.append(pos + Vector2(cos(a), sin(a)) * rr)
-		var drops: Array = []
-		for i in randi_range(8, 18):
-			var a := randf() * TAU
-			var d := r * randf_range(1.3, 3.6)
-			drops.append([pos + Vector2(cos(a), sin(a)) * d, randf_range(2.0, 9.0)])
-		var drips: Array = []
-		for i in randi_range(0, 3):
-			var x := pos.x + randf_range(-r * 0.6, r * 0.6)
-			drips.append([Vector2(x, pos.y), randf_range(r, r * 3.0), randf_range(3.0, 7.0)])
-		items.append({"pts": pts, "drops": drops, "drips": drips, "col": col, "life": 6.0 if fresh else -1.0})
-		queue_redraw()
-
-	func _process(delta: float) -> void:
-		var dirty := false
-		for it in items:
-			if it.life > 0.0:
-				it.life -= delta
-				dirty = true
-		items = items.filter(func(it): return it.life == -1.0 or it.life > 0.0)
-		if dirty:
-			queue_redraw()
-
-	func _draw() -> void:
-		for it in items:
-			var c: Color = it.col
-			if it.life > 0.0:
-				c.a *= clampf(it.life / 2.0, 0.0, 1.0)
-			draw_colored_polygon(it.pts, c)
-			for d in it.drops:
-				draw_circle(d[0], d[1], c)
-			for dr in it.drips:
-				draw_line(dr[0], dr[0] + Vector2(0, dr[1]), c, dr[2])
-				draw_circle(dr[0] + Vector2(0, dr[1]), dr[2] * 0.9, c)
+	overlay = Control.new()
+	overlay.set_anchors_preset(Control.PRESET_FULL_RECT)
+	hud.add_child(overlay)
 
 
-func _toggle_motion() -> void:
-	calm_motion = not calm_motion
-	splats.visible = not calm_motion
-	fever_overlay.visible = not calm_motion
-	motion_button.text = "Motion: calm [M]" if calm_motion else "Motion: gonzo [M]"
+func _overlay_panel(lines: Array) -> void:
+	for c in overlay.get_children():
+		c.queue_free()
+	var shade := ColorRect.new()
+	shade.color = Color(0.016, 0.016, 0.022, 0.86)
+	shade.set_anchors_preset(Control.PRESET_FULL_RECT)
+	overlay.add_child(shade)
+	var box := VBoxContainer.new()
+	box.set_anchors_preset(Control.PRESET_CENTER)
+	box.position = Vector2(-330, -170)
+	box.custom_minimum_size = Vector2(660, 0)
+	box.add_theme_constant_override("separation", 7)
+	overlay.add_child(box)
+	for line in lines:
+		var l := _mk_label(line[1], line[2])
+		l.text = line[0]
+		l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		box.add_child(l)
+	overlay.visible = true
 
 
-# Synthetic state checks only; not a signed or human gameplay receipt.
-func _smoke_test() -> void:
-	var errors: Array[String] = []
-	if towers.is_empty() or total_orbs <= 0:
-		errors.append("public repo snapshot did not create a playable world")
-	if not SOLO_TEXTURE or SOLO_TEXTURE.get_width() <= 0:
-		errors.append("character texture is missing")
-	if errors.is_empty():
-		var first: Area3D = orbs[0]
-		_on_orb(self, first)
-		if collected != 0:
-			errors.append("non-player collected an orb")
-		_on_orb(player, first)
-		_on_orb(player, first)
-		if collected != 1:
-			errors.append("duplicate collision counted twice")
-		for orb in orbs.duplicate():
-			_on_orb(player, orb)
-		if collected != total_orbs or not finished or not banner.visible:
-			errors.append("complete run did not reach completion")
-		if not calm_motion or fever_overlay.visible or splats.visible:
-			errors.append("calm motion must hide distortion and splats by default")
-		_toggle_motion()
-		if calm_motion or not splats.visible or not fever_overlay.visible:
-			errors.append("motion toggle failed")
-		_toggle_motion()
-	if not errors.is_empty():
-		for error in errors:
-			push_error(error)
-		get_tree().quit(1)
+func _show_start() -> void:
+	active = false
+	ended = false
+	_overlay_panel([
+		["BLACKOUT CITY", 40, COL_GOLD],
+		["The estate has gone dark. You are the last live current.", 17, COL_INK],
+		["Every tower is a live GitHub repo from the Meshtool estate. Touch a tower to boot it. Chain boots to raise voltage and win back charge. Lit towers decay — recently pushed repos hold their light longer.", 15, COL_DIM],
+		["Light the whole skyline on one charge to SEAL THE DISTRICT.", 15, COL_CYAN],
+		["", 10, COL_DIM],
+		["Click the game, then press any key to start.", 15, COL_INK],
+	])
+
+
+func _show_sealed() -> void:
+	var rc: Dictionary = model.receipt()
+	_save_receipt(rc)
+	var latest := _latest_push_label()
+	var open_items := int(desk.get("open", 0)) if not desk.is_empty() else 0
+	_overlay_panel([
+		["DISTRICT SEALED", 40, COL_GOLD],
+		["%d towers · %.1fs · max voltage ×%d · %d decays fought off" %
+				[rc["towers"], rc["elapsed_s"], rc["max_voltage"], rc["decays"]], 17, COL_INK],
+		["RUN RECEIPT  " + str(rc["id"]).substr(0, 26) + "…   (local replay only — Runtime signature NOT ISSUED)", 13, COL_CYAN],
+		["", 10, COL_DIM],
+		["THE COMPANY BEHIND THIS CITY", 15, COL_GOLD],
+		["This skyline is real: %d public repos, latest push %s, %d work items open on the desk right now. Built by one human and a crew of AI agents — and every run of this game leaves a receipt. That is the product: provable work, playable." %
+				[repos.size(), latest, open_items], 15, COL_INK],
+		["Meshtool · Every run, proven.   meshtool.ai  ·  github.com/Meshtool  ·  founder@meshtool.ai", 15, COL_CYAN],
+		["[1] open meshtool.ai   [2] open GitHub   [R] run it again", 14, COL_DIM],
+	])
+
+
+func _show_dark() -> void:
+	_overlay_panel([
+		["THE GRID WENT DARK", 38, COL_ALARM],
+		["Your charge ran out with %d of %d towers lit." %
+				[model.lit_count(), tower_order.size()], 17, COL_INK],
+		["Chain boots faster — voltage multiplies the charge you win back.", 15, COL_DIM],
+		["[R] try again", 15, COL_INK],
+	])
+
+
+func _latest_push_label() -> String:
+	var best := 36500.0
+	for r in repos:
+		best = minf(best, _days_since_push(r))
+	if best < 1.0:
+		return "today"
+	if best < 2.0:
+		return "yesterday"
+	return "%d days ago" % int(best)
+
+
+func _save_receipt(rc: Dictionary) -> void:
+	var all: Array = []
+	if FileAccess.file_exists(RECEIPT_PATH):
+		var parsed = JSON.parse_string(FileAccess.get_file_as_string(RECEIPT_PATH))
+		if typeof(parsed) == TYPE_ARRAY:
+			all = parsed
+	all.append(rc)
+	var f := FileAccess.open(RECEIPT_PATH, FileAccess.WRITE)
+	if f:
+		f.store_string(JSON.stringify(all))
+
+
+# ───────────────────────── run control ─────────────────────────
+
+func start_run() -> void:
+	_setup_model()
+	for id in tower_order:
+		towers[id]["body_mat"].emission_energy_multiplier = 0.0
+		towers[id]["cap_mat"].albedo_color = Color(COL_CYAN, 0.18)
+	player.position = Vector3(0, 0.7, 7)
+	velocity = Vector3.ZERO
+	active = true
+	ended = false
+	overlay.visible = false
+	for c in overlay.get_children():
+		c.queue_free()
+
+
+func boot_tower(id: String) -> bool:
+	var ok: bool = model.boot(id)
+	if ok:
+		towers[id]["cap_mat"].albedo_color = Color(COL_GOLD, 0.95)
+	return ok
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo:
+		var key: int = event.keycode
+		if key == KEY_R:
+			start_run()
+			return
+		if key == KEY_M:
+			calm = not calm
+			return
+		if not active and not ended:
+			start_run()
+			return
+		if ended:
+			if key == KEY_1:
+				OS.shell_open("https://meshtool.ai")
+			elif key == KEY_2:
+				OS.shell_open("https://github.com/Meshtool")
+			return
+		if key == KEY_E and near_id != "":
+			var url := str(towers[near_id]["repo"].get("url", ""))
+			if url.begins_with("https://"):
+				OS.shell_open(url)
+
+
+func _physics_process(dt: float) -> void:
+	if not active or ended:
 		return
-	print("SOLO_SMOKE_PASS: texture, world, player-only collection, duplicate guard, completion, calm motion")
-	get_tree().quit(0)
+
+	# movement
+	var dir := Vector3.ZERO
+	if Input.is_key_pressed(KEY_A) or Input.is_key_pressed(KEY_LEFT):
+		dir.x -= 1
+	if Input.is_key_pressed(KEY_D) or Input.is_key_pressed(KEY_RIGHT):
+		dir.x += 1
+	if Input.is_key_pressed(KEY_W) or Input.is_key_pressed(KEY_UP):
+		dir.z -= 1
+	if Input.is_key_pressed(KEY_S) or Input.is_key_pressed(KEY_DOWN):
+		dir.z += 1
+	if dir.length() > 0:
+		velocity += dir.normalized() * MOVE_ACCEL * dt
+	velocity -= velocity * FRICTION * dt
+	if velocity.length() > MOVE_MAX * (1.6 if Input.is_key_pressed(KEY_SPACE) else 1.0):
+		velocity = velocity.normalized() * MOVE_MAX
+	player.position += velocity * dt
+	player.position.x = clampf(player.position.x, -130.0, 130.0)
+	player.position.z = clampf(player.position.z, -14.0, 14.0)
+
+	# camera chase
+	var target := player.position + Vector3(0, 11, 15)
+	cam.position = cam.position.lerp(target, 1.0 - exp(-4.0 * dt))
+
+	# rules
+	model.tick(dt)
+
+	# proximity: boot + card
+	near_id = ""
+	for id in tower_order:
+		var pos: Vector3 = towers[id]["pos"]
+		var d2 := Vector2(player.position.x - pos.x, player.position.z - pos.z).length()
+		if d2 < BOOT_RADIUS:
+			near_id = id
+			if not model.lit.has(id):
+				boot_tower(id)
+			break
+
+	_update_visuals(dt)
+
+	if model.won:
+		ended = true
+		active = false
+		_show_sealed()
+	elif model.dark:
+		ended = true
+		active = false
+		_show_dark()
+
+
+func _dash_input(event: InputEventKey) -> void:
+	if event.keycode == KEY_SPACE and event.pressed and not event.echo and active:
+		if model.dash():
+			if velocity.length() > 0.5:
+				velocity = velocity.normalized() * DASH_BURST
+			player_light.light_energy = 4.5
+
+
+func _input(event: InputEvent) -> void:
+	if event is InputEventKey:
+		_dash_input(event)
+
+
+func _update_visuals(dt: float) -> void:
+	# towers glow by remaining light
+	for id in tower_order:
+		var mat: StandardMaterial3D = towers[id]["body_mat"]
+		var target := 0.0
+		if model.lit.has(id):
+			var frac: float = clampf(model.lit[id] / model.hold_s[id], 0.0, 1.0)
+			target = 0.25 + 1.4 * frac
+			if frac < 0.2 and not calm:
+				target *= 0.6 + 0.4 * absf(sin(model.elapsed * 9.0))  # dying flicker
+		else:
+			towers[id]["cap_mat"].albedo_color = Color(COL_CYAN, 0.18)
+		mat.emission_energy_multiplier = lerpf(mat.emission_energy_multiplier, target, 1.0 - exp(-6.0 * dt))
+
+	player_light.light_energy = lerpf(player_light.light_energy, 2.4, 1.0 - exp(-3.0 * dt))
+
+	# hud
+	var cfrac: float = model.charge / BlackoutModel.CHARGE_MAX
+	charge_fill.custom_minimum_size.x = 220.0 * cfrac
+	charge_fill.size.x = 220.0 * cfrac
+	charge_fill.color = COL_GOLD if cfrac > 0.25 else COL_ALARM
+	voltage_label.text = "VOLTAGE ×%d" % model.voltage
+	lit_label.text = "LIT %d / %d" % [model.lit_count(), tower_order.size()]
+	timer_label.text = "%.1fs" % model.elapsed
+	var window: float = BlackoutModel.CHAIN_WINDOW_S - (model.elapsed - model.last_boot_t)
+	chain_label.text = ("chain window %.1fs" % window) if (window > 0.0 and model.boots > 0) else ""
+
+	# tower card
+	if near_id != "":
+		var r: Dictionary = towers[near_id]["repo"]
+		card_label.text = "%s\n%s\n%s · pushed %s\n[E] open on GitHub" % [
+			_repo_id(r), str(r.get("desc", "")),
+			str(r.get("lang", "?")), str(r.get("pushed", "?")).substr(0, 10)]
+		card_panel.visible = true
+	else:
+		card_panel.visible = false
